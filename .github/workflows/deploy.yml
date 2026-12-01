@@ -162,54 +162,89 @@ jobs:
           ssh-keygen -y -f "$HOME/.ssh/id_ed25519" >/dev/null
           ssh-keygen -lf "$HOME/.ssh/known_hosts" >/dev/null
 
-      - name: Verify running services, logs, HTTP and health
-        shell: bash
-        env:
-          SSH_HOST: ${{ secrets.SSH_HOST }}
-          SSH_USER: ${{ secrets.SSH_USER }}
-          SSH_PORT: ${{ secrets.SSH_PORT }}
-        run: |
-          set -euo pipefail
-          ssh -i "$HOME/.ssh/id_ed25519" -p "$SSH_PORT" \
-            -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            "$SSH_USER@$SSH_HOST" 'bash -se' <<'REMOTE'
-          set -euo pipefail
-          cd /root/huytuan/checkscam-cicd
 
-          echo '=== docker compose ps ==='
-          docker compose -p checkscam-cicd ps
+    name: Verify running services, logs, HTTP and health
+    shell: bash
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_PORT: ${{ secrets.SSH_PORT }}
 
-          echo '=== docker compose logs ==='
-          docker compose -p checkscam-cicd logs --tail=30 backend frontend nginx-proxy
+    run: |
+      set -euo pipefail
 
-          echo '=== Container state assertions ==='
-          for service in mysql backend frontend nginx-proxy; do
-            container_id="$(docker compose -p checkscam-cicd ps -q "$service")"
-            test -n "$container_id"
-            test "$(docker inspect -f '{{.State.Running}}' "$container_id")" = true
-          done
-          for service in mysql backend; do
-            container_id="$(docker compose -p checkscam-cicd ps -q "$service")"
-            test "$(docker inspect -f '{{.State.Health.Status}}' "$container_id")" = healthy
-          done
+      ssh -i "$HOME/.ssh/id_ed25519" -p "$SSH_PORT" \
+        -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        "$SSH_USER@$SSH_HOST" 'bash -se' <<'REMOTE'
 
-          echo '=== Backend HTTP response and health ==='
-          curl --fail --silent --show-error --max-time 20 \
-            http://127.0.0.1:8082/actuator/health | tee /tmp/checkscam-health-response.json
-          echo
-          grep -Eq '"status"[[:space:]]*:[[:space:]]*"UP"' /tmp/checkscam-health-response.json
-          rm -f /tmp/checkscam-health-response.json
+      set -euo pipefail
 
-          echo '=== Nginx HTTP response (may need an application Host header) ==='
-          http_code="$(curl --silent --show-error --max-time 20 \
-            --output /dev/null --write-out '%{http_code}' \
-            http://127.0.0.1:8017/)"
-          echo "Nginx returned HTTP $http_code"
-          test "$http_code" != 000
-          if [[ "$http_code" =~ ^5 ]]; then
-            echo 'Nginx returned a 5xx error'
-            exit 1
-          fi
+      cd /root/huytuan/checkscam-cicd
 
-          echo 'Verification passed.'
-          REMOTE
+      COMPOSE=(docker compose -p checkscam-cicd)
+
+      echo '=== Docker compose status ==='
+      "${COMPOSE[@]}" ps
+
+      echo '=== Container state assertions ==='
+      for service in mysql backend frontend nginx-proxy; do
+        container_id="$("${COMPOSE[@]}" ps -q "$service")"
+        test -n "$container_id"
+        test "$(docker inspect -f '{{.State.Running}}' "$container_id")" = true
+        echo "$service: running"
+      done
+
+      echo '=== Container health assertions ==='
+      for service in mysql backend; do
+        container_id="$("${COMPOSE[@]}" ps -q "$service")"
+        test "$(docker inspect -f '{{.State.Health.Status}}' "$container_id")" = healthy
+        echo "$service: healthy"
+      done
+
+      echo '=== Backend internal HTTP health ==='
+      health_response="$("${COMPOSE[@]}" exec -T backend \
+        wget -q -T 20 -O - \
+        http://127.0.0.1:8080/actuator/health)"
+
+      echo "$health_response"
+
+      echo "$health_response" | \
+        grep -Eq '"status"[[:space:]]*:[[:space:]]*"UP"'
+
+      echo 'Backend health check passed.'
+
+      echo '=== Nginx configuration validation ==='
+      "${COMPOSE[@]}" exec -T nginx-proxy nginx -t
+
+      echo '=== Nginx frontend HTTP response ==='
+      http_code="$(curl --silent --show-error --max-time 20 \
+        --header 'Host: cule.io.vn' \
+        --output /dev/null --write-out '%{http_code}' \
+        http://127.0.0.1:8017/)"
+
+      echo "Nginx returned HTTP $http_code"
+
+      if [[ ! "$http_code" =~ ^[23][0-9]{2}$ ]]; then
+        echo 'Nginx frontend verification failed.'
+        exit 1
+      fi
+
+      echo '=== Backend port exposure check ==='
+      backend_ports="$(docker port checkscam-backend)"
+
+      if [[ -n "$backend_ports" ]]; then
+        echo 'Security check failed: Backend has published ports.'
+        exit 1
+      fi
+
+      echo 'Backend has no published ports.'
+
+      echo '=== Nginx port binding check ==='
+      test "$(docker port checkscam-nginx 80/tcp)" = "127.0.0.1:8017"
+
+      echo 'Nginx is bound to localhost only.'
+
+      echo '=== Verification passed ==='
+
+      REMOTE
+
